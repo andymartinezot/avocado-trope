@@ -68,6 +68,8 @@ pub enum Cli {
         json: bool,
         /// Show made-up rows from this file instead of asking Herdr.
         demo: Option<PathBuf>,
+        /// Where agents come from: `auto`, `herdr` (the TUI) or `hc` (the app).
+        source: String,
     },
     /// Two sessions side by side.
     Compare {
@@ -97,7 +99,7 @@ USAGE:
     avocado-trope <file.jsonl>     replay a recording, played from the start
     avocado-trope <id>             replay a session by id, or a unique prefix of one
     avocado-trope <dir>            follow another project's live session
-    avocado-trope fleet            every agent in Herdr on one screen
+    avocado-trope fleet            every agent in Herdr (TUI or app) on one screen
     avocado-trope compare <a> <b>  two sessions side by side, on one clock
     avocado-trope inspect <target> headless: print the session tree + info
 
@@ -110,6 +112,7 @@ FLEET:
     --interval N           seconds between polls (default 2)
     --notify               Herdr notification when an agent starts needing you
     --json                 print one snapshot and exit
+    --source <name>        auto (default), herdr (the TUI) or hc (the Herdr app)
 
 INSPECT:
     --json, --markdown     as data; contains prompts, paths and errors
@@ -192,6 +195,7 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli> {
     if args.peek().map(String::as_str) == Some("fleet") {
         args.next();
         let (mut interval, mut notify, mut json, mut demo) = (2u64, false, false, None);
+        let mut source = "auto".to_string();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--interval" => {
@@ -206,6 +210,15 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli> {
                 }
                 "--notify" => notify = true,
                 "--json" => json = true,
+                "--source" => {
+                    let v = args
+                        .next()
+                        .ok_or_else(|| anyhow!("--source requires auto, herdr or hc\n\n{USAGE}"))?;
+                    if !matches!(v.as_str(), "auto" | "herdr" | "hc") {
+                        bail!("--source must be auto, herdr or hc, got {v:?}");
+                    }
+                    source = v;
+                }
                 "--demo" => {
                     let v = args
                         .next()
@@ -221,6 +234,7 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Cli> {
             notify,
             json,
             demo,
+            source,
         });
     }
 
@@ -404,12 +418,14 @@ async fn run_fleet(
     notify: bool,
     json: bool,
     demo: Option<PathBuf>,
+    source: String,
 ) -> Result<()> {
     use zoetrope::fleet::{self, Snapshot, Source};
     let source = match &demo {
         Some(path) => Source::demo(path).map_err(|e| anyhow!("{}: {e}", path.display()))?,
-        None => Source::Herdr,
+        None => fleet::detect(&source).await,
     };
+    let core = matches!(source, Source::Core);
     let (tx, mut rx) = tokio::sync::watch::channel(Snapshot::default());
     let poller = fleet::poll(source, std::time::Duration::from_secs(interval), notify, tx);
     if json {
@@ -429,7 +445,7 @@ async fn run_fleet(
     }
     pick_theme(theme);
     tokio::spawn(poller);
-    fleet::view::run(rx, demo.is_some()).await?;
+    fleet::view::run(rx, demo.is_some(), core).await?;
     // Don't wait on a transcript read that's still running: nobody needs it.
     std::process::exit(0);
 }
@@ -721,7 +737,8 @@ async fn main() -> Result<()> {
             notify,
             json,
             demo,
-        } => run_fleet(theme, interval, notify, json, demo).await,
+            source,
+        } => run_fleet(theme, interval, notify, json, demo, source).await,
         Cli::Compare { a, b, speed, theme } => run_compare(a, b, speed, theme).await,
         other => run_tui(other).await,
     }

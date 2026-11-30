@@ -215,6 +215,18 @@ Columns drop out as the window narrows, least useful first. With `--notify`, her
 notification when an agent starts waiting on you or gets stuck, once per change. `avocado-trope fleet --json`
 prints one snapshot for scripts.
 
+### In the Herdr desktop app
+
+The fleet also works in the [Herdr app](https://github.com/herdrdev/herdr-app), whose terminals run
+in herdr-core. Run from an app terminal, it lists the app's agents with `hc ls`, groups them by space in
+the app's sidebar order, and `enter` jumps with `herdr-app do pane.focus`. A Claude Code agent's
+session comes from Claude's own `~/.claude/sessions/<pid>.json`. A Codex agent shows its status, but
+without a session the fleet has no transcript to read for it. `--notify` does nothing there: the app
+alerts on its own.
+
+It picks the source by where it runs: a herdr TUI pane uses herdr, an app terminal uses herdr-core,
+and elsewhere it asks herdr first. `--source herdr` or `--source hc` chooses.
+
 In the fleet, only an agent herdr reports as working can be stuck, and one with no open call counts
 too when its transcript has been quiet for the `--stuck-after` time. That can be a long think rather
 than a hang, so treat `⚠` as "take a look".
@@ -288,7 +300,8 @@ Claude Code and Codex write a transcript for every session. Each format enters t
 A fold builds the session model from those facts, and the graph, sidebar, log, fleet and exports all
 read that model.
 
-The fleet asks herdr who is running (`herdr agent list`, a few milliseconds), parses each transcript
+The fleet asks herdr who is running (`herdr agent list`, a few milliseconds, or `hc ls` in the Herdr
+app), parses each transcript
 once and then reads only what was appended. That work runs on a background task that publishes
 finished rows, and the screen redraws only when a row changes.
 
@@ -318,6 +331,7 @@ zoetrope, for the design of the core.
 | `--interval N` | `fleet` | Seconds between polls (default 2) |
 | `--notify` | `fleet` | Notify through herdr when an agent starts needing you |
 | `--json` | `fleet`, `inspect` | Print JSON and exit |
+| `--source auto\|herdr\|hc` | `fleet` | Read agents from the herdr TUI or the Herdr app's herdr-core (default: by where it runs) |
 | `--markdown` | `inspect` | Print Markdown and exit |
 | `--demo <file>` | `fleet` | Made-up rows from a file, for recordings |
 
@@ -328,8 +342,9 @@ zoetrope, for the design of the core.
 - **Never touches your sessions:** transcripts are only read. It can't type into an agent or change
   a pane. `enter` only moves focus.
 - **No network:** nothing in the program opens a connection, and there is no telemetry.
-- **Only starts two programs:** `avocado-trope fleet` runs `herdr`, and `g` runs `avocado-trope` itself. Both use fixed
-  arguments with no shell, and herdr calls are killed after 5 seconds. Session text never reaches a
+- **Only starts what it needs:** `avocado-trope fleet` runs `herdr`, or in the Herdr app `hc` and
+  `herdr-app`, and `g` runs `avocado-trope` itself. All use fixed arguments with no shell, and each
+  call is killed after 5 seconds. Session text never reaches a
   shell; a notification's text is passed as a single argument.
 - **Cleans what it shows:** transcripts can hold anything, so control characters are dropped before
   they reach your terminal.

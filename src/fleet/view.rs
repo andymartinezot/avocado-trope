@@ -714,7 +714,8 @@ fn open_graph(row: &Row) -> Result<(), String> {
 }
 
 /// The interactive loop.
-pub async fn run(mut rx: latest::Receiver<Snapshot>, demo: bool) -> anyhow::Result<()> {
+/// `core`: the agents come from herdr-core, so a jump goes through the Herdr app.
+pub async fn run(mut rx: latest::Receiver<Snapshot>, demo: bool, core: bool) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     execute!(stdout(), EnableMouseCapture)?;
     crate::tui::install_panic_hook();
@@ -780,7 +781,12 @@ pub async fn run(mut rx: latest::Receiver<Snapshot>, demo: bool) -> anyhow::Resu
             Action::None | Action::Redraw => {}
             Action::Focus(_) if demo => view.message = Some("jumps to the pane in Herdr".into()),
             Action::Focus(pane) => {
-                view.message = match herdr(&["agent", "focus", &pane]).await {
+                let jumped = if core {
+                    super::core::focus(&pane).await
+                } else {
+                    herdr(&["agent", "focus", &pane]).await
+                };
+                view.message = match jumped {
                     Ok(_) => Some(format!("jumped to {pane}")),
                     Err(e) => Some(e),
                 };

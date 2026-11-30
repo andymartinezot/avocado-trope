@@ -1,6 +1,7 @@
 //! Fleet view: every agent Herdr knows about, on one screen.
 //!
-//! `avocado-trope fleet` asks Herdr who is running (`herdr agent list`, a few ms), and
+//! `avocado-trope fleet` asks Herdr who is running (`herdr agent list`, a few ms, or in
+//! the Herdr desktop app herdr-core's `hc ls`, see [`core`]), and
 //! follows each agent's transcript to fill in what Herdr doesn't know: model,
 //! context, the last tool, failures, files, whether it is stuck.
 //!
@@ -9,9 +10,11 @@
 //! on a background task that publishes finished rows, so the UI only ever
 //! draws, and only when a row changed ([`view`]).
 
+pub mod core;
 pub mod view;
 pub mod watch;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +118,12 @@ impl Row {
     }
 }
 
+/// Workspace id to its name and sidebar position.
+pub type Spaces = HashMap<String, (String, u32)>;
+
+/// What one poll of a live source finds.
+pub type Polled = (Vec<Entry>, Spaces);
+
 /// What the poller publishes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
@@ -162,22 +171,30 @@ pub fn herdr_bin() -> String {
         .unwrap_or_else(|| "herdr".to_string())
 }
 
-/// Run `herdr <args>` and return stdout. Fixed argv, no shell; killed if it
-/// outlives `HERDR_TIMEOUT`, so a wedged Herdr can't wedge the poller.
+/// Run `herdr <args>` and return stdout.
 pub async fn herdr(args: &[&str]) -> Result<String, String> {
-    let run = Command::new(herdr_bin())
+    run_tool(&herdr_bin(), args).await
+}
+
+/// Run `<bin> <args>` and return stdout. Fixed argv, no shell; killed if it
+/// outlives `HERDR_TIMEOUT`, so a wedged Herdr can't wedge the poller.
+pub async fn run_tool(bin: &str, args: &[&str]) -> Result<String, String> {
+    let name = std::path::Path::new(bin)
+        .file_name()
+        .map_or(bin.to_string(), |n| n.to_string_lossy().into_owned());
+    let run = Command::new(bin)
         .args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
     match tokio::time::timeout(HERDR_TIMEOUT, run).await {
-        Err(_) => Err("herdr did not answer".to_string()),
-        Ok(Err(e)) => Err(format!("cannot run herdr: {e}")),
+        Err(_) => Err(format!("{name} did not answer")),
+        Ok(Err(e)) => Err(format!("cannot run {name}: {e}")),
         Ok(Ok(out)) if out.status.success() => {
             Ok(String::from_utf8_lossy(&out.stdout).into_owned())
         }
         Ok(Ok(out)) => Err(format!(
-            "herdr failed: {}",
+            "{name} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )),
     }
@@ -185,11 +202,43 @@ pub async fn herdr(args: &[&str]) -> Result<String, String> {
 
 /// Where rows come from.
 pub enum Source {
-    /// A running Herdr.
+    /// A running Herdr TUI.
     Herdr,
+    /// herdr-core, which runs the Herdr desktop app's terminals.
+    Core,
     /// Made-up rows, one frame per poll, for recordings and tests. A frame is
     /// the JSON list of [`Row`]s.
     Demo { frames: Vec<Vec<Row>>, next: usize },
+}
+
+/// Which live source to read, given a `--source` value (`auto`, `herdr`, `hc`)
+/// and the environment.
+pub fn pick(wanted: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<Source> {
+    let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
+    match wanted {
+        "herdr" => Some(Source::Herdr),
+        "hc" | "core" => Some(Source::Core),
+        // Inside a Herdr TUI pane, or a terminal of the Herdr app.
+        "auto" if set("HERDR_ENV") || set("HERDR_PANE_ID") => Some(Source::Herdr),
+        "auto" if set("HC_TERMINAL_ID") => Some(Source::Core),
+        "auto" => None,
+        _ => None,
+    }
+}
+
+/// The live source to read: the one `pick` names, else whichever answers,
+/// the Herdr TUI first.
+pub async fn detect(wanted: &str) -> Source {
+    if let Some(source) = pick(wanted, &|k| std::env::var(k).ok()) {
+        return source;
+    }
+    if herdr(&["agent", "list"]).await.is_ok() {
+        return Source::Herdr;
+    }
+    if run_tool(&core::hc_bin(), &["ls", "--json"]).await.is_ok() {
+        return Source::Core;
+    }
+    Source::Herdr
 }
 
 impl Source {
@@ -219,7 +268,11 @@ fn newly_attention<'a>(before: &[Row], now: &'a [Row]) -> Vec<&'a Row> {
         .collect()
 }
 
-async fn notify(row: &Row) {
+async fn notify(row: &Row, core: bool) {
+    if core {
+        // The Herdr app has no notification command; it alerts on its own.
+        return;
+    }
     let why = match (&row.stuck, row.status.as_str()) {
         (_, "blocked") => "waiting on you".to_string(),
         (Some(s), _) => format!("stuck on {s}"),
@@ -241,6 +294,55 @@ async fn notify(row: &Row) {
         "none",
     ])
     .await;
+}
+
+/// Bring the transcripts of one poll's entries up to date, off the async
+/// runtime, and make the snapshot. A failed poll keeps the last good rows.
+async fn fold(
+    tx: &latest::Sender<Snapshot>,
+    watchers: &mut Option<watch::Watchers>,
+    fetched: Result<Polled, String>,
+) -> Snapshot {
+    let (entries, space) = match fetched {
+        Err(error) => {
+            return Snapshot {
+                rows: tx.borrow().rows.clone(),
+                error: Some(error),
+                loading: 0,
+            };
+        }
+        Ok(found) => found,
+    };
+    let mut w = watchers.take().unwrap_or_default();
+    let progress = tx.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let rows = w.update(&entries, &space, chrono::Utc::now(), |rows, loading| {
+            // A first read can take a while on a big
+            // transcript: show what's ready as it lands.
+            progress.send_replace(Snapshot {
+                rows: rows.to_vec(),
+                error: None,
+                loading,
+            });
+        });
+        (w, rows)
+    })
+    .await;
+    match done {
+        Ok((w, rows)) => {
+            *watchers = Some(w);
+            Snapshot {
+                rows,
+                error: None,
+                loading: 0,
+            }
+        }
+        Err(e) => Snapshot {
+            rows: tx.borrow().rows.clone(),
+            error: Some(format!("reading sessions failed: {e}")),
+            loading: 0,
+        },
+    }
 }
 
 /// The background task: poll, fold, publish. Ends when the UI goes away.
@@ -269,6 +371,10 @@ pub async fn poll(
                     loading: 0,
                 }
             }
+            Source::Core => {
+                let fetched = core::poll_entries().await;
+                fold(&tx, &mut watchers, fetched).await
+            }
             Source::Herdr => {
                 // Workspace names rarely change; ask now and then.
                 if polls.is_multiple_of(15)
@@ -277,20 +383,10 @@ pub async fn poll(
                     spaces = parse_workspaces(&json);
                 }
                 polls += 1;
-                match herdr(&["agent", "list"])
+                let fetched = herdr(&["agent", "list"])
                     .await
                     .and_then(|j| parse_agents(&j))
-                {
-                    Err(error) => {
-                        let rows = tx.borrow().rows.clone();
-                        Snapshot {
-                            rows,
-                            error: Some(error),
-                            loading: 0,
-                        }
-                    }
-                    Ok(entries) => {
-                        let mut w = watchers.take().unwrap_or_default();
+                    .map(|entries| {
                         let space = spaces
                             .iter()
                             .map(|s| {
@@ -303,43 +399,14 @@ pub async fn poll(
                                 )
                             })
                             .collect();
-                        let progress = tx.clone();
-                        let done = tokio::task::spawn_blocking(move || {
-                            let rows =
-                                w.update(&entries, &space, chrono::Utc::now(), |rows, loading| {
-                                    // A first read can take a while on a big
-                                    // transcript: show what's ready as it lands.
-                                    progress.send_replace(Snapshot {
-                                        rows: rows.to_vec(),
-                                        error: None,
-                                        loading,
-                                    });
-                                });
-                            (w, rows)
-                        })
-                        .await;
-                        match done {
-                            Ok((w, rows)) => {
-                                watchers = Some(w);
-                                Snapshot {
-                                    rows,
-                                    error: None,
-                                    loading: 0,
-                                }
-                            }
-                            Err(e) => Snapshot {
-                                rows: tx.borrow().rows.clone(),
-                                error: Some(format!("reading sessions failed: {e}")),
-                                loading: 0,
-                            },
-                        }
-                    }
-                }
+                        (entries, space)
+                    });
+                fold(&tx, &mut watchers, fetched).await
             }
         };
         if notifying && seen_first {
             for row in newly_attention(&before, &snapshot.rows) {
-                notify(row).await;
+                notify(row, matches!(source, Source::Core)).await;
             }
         }
         before = snapshot.rows.clone();
@@ -387,6 +454,35 @@ mod tests {
             Some("abc")
         );
         assert_eq!(agents[1].agent, None);
+    }
+
+    #[test]
+    fn picks_the_source_from_where_it_runs() {
+        let env = |vars: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                vars.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let is = |s: Option<Source>, core: bool| match s {
+            Some(Source::Core) => core,
+            Some(Source::Herdr) => !core,
+            _ => false,
+        };
+        assert!(is(pick("auto", &env(&[("HERDR_ENV", "1")])), false));
+        assert!(is(pick("auto", &env(&[("HC_TERMINAL_ID", "t6")])), true));
+        // A TUI pane inside an app terminal: the innermost, Herdr, wins.
+        assert!(is(
+            pick(
+                "auto",
+                &env(&[("HC_TERMINAL_ID", "t6"), ("HERDR_PANE_ID", "p1")])
+            ),
+            false
+        ));
+        assert!(pick("auto", &env(&[])).is_none());
+        assert!(is(pick("hc", &env(&[("HERDR_ENV", "1")])), true));
+        assert!(is(pick("herdr", &env(&[("HC_TERMINAL_ID", "t6")])), false));
     }
 
     #[test]
